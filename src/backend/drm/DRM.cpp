@@ -2658,10 +2658,11 @@ SP<IBuffer> Aquamarine::CDRMOutput::mgpuNextBuffer(SP<IAllocator> allocator, SP<
     if (!cursor)
         OPTIONS.length = std::max(OPTIONS.length, chain->currentOptions().length);
     if (cursor) {
-        // The cursor chain is ours alone: take the source's format and a 3-deep ring so multiple
-        // setCursor updates within one vblank never overwrite the live front cursor or pendingCursor.
+        // The cursor chain is ours alone: take the source's format and a four-deep ring
+        // (front, back, and two ping-pong pendingCursor slots) so repeated setCursor
+        // updates within one vblank never stall or overwrite live state.
         OPTIONS.format = format;
-        OPTIONS.length = 3;
+        OPTIONS.length = 4;
     }
 
     if (syncRequired) {
