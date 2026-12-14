@@ -402,7 +402,8 @@ Aquamarine::CDRMRenderer::~CDRMRenderer() {
 }
 
 void CDRMRenderer::loadEGLAPI() {
-    const std::string EGLEXTENSIONS = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+    const char*       rawExts       = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+    const std::string EGLEXTENSIONS = rawExts ? rawExts : "";
 
     backend->log(AQ_LOG_DEBUG, std::format("Supported EGL client extensions: ({}) {}", std::count(EGLEXTENSIONS.begin(), EGLEXTENSIONS.end(), ' '), EGLEXTENSIONS));
 
@@ -454,7 +455,8 @@ void CDRMRenderer::initContext() {
         return;
     }
 
-    std::string EGLEXTENSIONS = eglQueryString(egl.display, EGL_EXTENSIONS);
+    const char* rawDispExts   = eglQueryString(egl.display, EGL_EXTENSIONS);
+    std::string EGLEXTENSIONS = rawDispExts ? rawDispExts : "";
 
     exts.IMG_context_priority               = EGLEXTENSIONS.contains("IMG_context_priority");
     exts.EXT_create_context_robustness      = EGLEXTENSIONS.contains("EXT_create_context_robustness");
@@ -531,7 +533,8 @@ void CDRMRenderer::initContext() {
 
     CEglContextGuard eglContext(*this);
 
-    EGLEXTENSIONS = (const char*)glGetString(GL_EXTENSIONS);
+    const char*      rawGlExts = (const char*)glGetString(GL_EXTENSIONS);
+    EGLEXTENSIONS              = rawGlExts ? rawGlExts : "";
 
     std::string gpuName = "unknown";
     char*       drmName = drmGetDeviceNameFromFd2(drmFD);
@@ -540,10 +543,13 @@ void CDRMRenderer::initContext() {
         free(drmName);
     }
 
+    const char* glVer      = (const char*)glGetString(GL_VERSION);
+    const char* glVendor   = (const char*)glGetString(GL_VENDOR);
+    const char* glRenderer = (const char*)glGetString(GL_RENDERER);
     backend->log(AQ_LOG_DEBUG, std::format("Creating CDRMRenderer on gpu {}", gpuName));
-    backend->log(AQ_LOG_DEBUG, std::format("Using: {}", (char*)glGetString(GL_VERSION)));
-    backend->log(AQ_LOG_DEBUG, std::format("Vendor: {}", (char*)glGetString(GL_VENDOR)));
-    backend->log(AQ_LOG_DEBUG, std::format("Renderer: {}", (char*)glGetString(GL_RENDERER)));
+    backend->log(AQ_LOG_DEBUG, std::format("Using: {}", glVer ? glVer : "unknown"));
+    backend->log(AQ_LOG_DEBUG, std::format("Vendor: {}", glVendor ? glVendor : "unknown"));
+    backend->log(AQ_LOG_DEBUG, std::format("Renderer: {}", glRenderer ? glRenderer : "unknown"));
     backend->log(AQ_LOG_DEBUG, std::format("Supported context extensions: ({}) {}", std::count(EGLEXTENSIONS.begin(), EGLEXTENSIONS.end(), ' '), EGLEXTENSIONS));
 
     exts.EXT_read_format_bgra        = EGLEXTENSIONS.contains("GL_EXT_read_format_bgra");
@@ -573,7 +579,7 @@ void CDRMRenderer::initResources() {
     shaderExt.proj      = glGetUniformLocation(shaderExt.program, "proj");
     shaderExt.posAttrib = glGetAttribLocation(shaderExt.program, "pos");
     shaderExt.texAttrib = glGetAttribLocation(shaderExt.program, "texcoord");
-    shaderExt.tex       = glGetUniformLocation(shaderExt.program, "tex");
+    shaderExt.tex       = glGetUniformLocation(shaderExt.program, "texture0");
     shaderExt.createVao();
 }
 
@@ -1247,7 +1253,7 @@ void CGLTex::setTexParameter(GLenum pname, GLint param) {
 
 CDRMRendererBufferInputAttachment::CDRMRendererBufferInputAttachment(Hyprutils::Memory::CWeakPointer<CDRMRenderer> renderer_, CGLTex&& tex_,
                                                                      std::vector<uint8_t> intermediateBuf_) :
-    tex(makeUnique<CGLTex>(std::move(tex_))), intermediateBuf(intermediateBuf_), renderer(renderer_) {}
+    tex(makeUnique<CGLTex>(std::move(tex_))), intermediateBuf(std::move(intermediateBuf_)), renderer(renderer_) {}
 
 CDRMRendererBufferInputAttachment::~CDRMRendererBufferInputAttachment() {
     if (renderer.expired())

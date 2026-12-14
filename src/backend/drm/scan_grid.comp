@@ -65,16 +65,21 @@ void main() {
         }
         idx -= n;
     }
-    if (rect.z == 0u || rect.w == 0u)
+    if (rect.z == 0u || rect.w == 0u) {
+        if (gl_LocalInvocationID.x == 0u)
+            d.dirty[wg] = 0u;
         return;
+    }
 
     const uint cx = rect.x + idx % rect.z;
     const uint cy = rect.y + idx / rect.z;
-    if (cx >= p.cols || cy >= p.rows)
+    if (cx >= p.cols || cy >= p.rows) {
+        if (gl_LocalInvocationID.x == 0u)
+            d.dirty[wg] = 0u;
         return;
+    }
 
     const ivec2 base = ivec2(int(cx * p.cell), int(cy * p.cell));
-    const uint  dst  = cy * p.cols + cx;
 
     uint changed      = 0u;
     const uint pixels = p.cell * p.cell;
@@ -129,7 +134,6 @@ void main() {
         uint acc = 0u;
         for (uint i = 0u; i < gl_WorkGroupSize.x; ++i)
             acc |= s_any[i];
-        if (acc != 0u)
-            d.dirty[dst] = 1u;
+        d.dirty[wg] = acc;
     }
 }

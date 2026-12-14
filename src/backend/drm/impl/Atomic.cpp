@@ -112,7 +112,11 @@ void Aquamarine::CDRMAtomicRequest::add(uint32_t id, uint32_t prop, uint64_t val
 
     // AQ_ATOMIC_DEBUG=1 dumps the request with real property names and blob
     // sizes; capped so a retry loop cannot flood the log.
-    if (const auto DBGENV = getenv("AQ_ATOMIC_DEBUG"); DBGENV && std::string{DBGENV} != "0") {
+    static const bool ATOMIC_DEBUG = [] {
+        const auto* DBGENV = getenv("AQ_ATOMIC_DEBUG");
+        return DBGENV && DBGENV[0] != '\0' && !(DBGENV[0] == '0' && DBGENV[1] == '\0');
+    }();
+    if (ATOMIC_DEBUG) {
         static int dumpCount = 0;
         if (dumpCount < 300) {
             ++dumpCount;
@@ -244,14 +248,7 @@ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPoint
     bool           maxBpcEmitted  = false;
 
     if (enable) {
-        drmModeModeInfo* currentMode = connector->getCurrentMode();
-        bool             modeDiffers = true;
-        if (currentMode) {
-            modeDiffers = memcmp(currentMode, &data.modeInfo, sizeof(drmModeModeInfo)) != 0;
-            free(currentMode);
-        }
-
-        if (modeDiffers)
+        if (data.modeset && data.atomic.blobbed)
             addConnectorModeset(connector, data);
 
         // Setup HDR
@@ -432,13 +429,20 @@ void Aquamarine::CDRMAtomicRequest::rollback(SDRMConnectorCommitData& data) {
     if (!conn)
         return;
 
-    conn->crtc->atomic.ownModeID = true;
     if (data.atomic.blobbed)
         rollbackBlob(&conn->crtc->atomic.modeID, data.atomic.modeBlob);
-    rollbackBlob(&conn->crtc->atomic.gammaLut, data.atomic.gammaLut);
-    rollbackBlob(&conn->crtc->atomic.ctm, data.atomic.ctmBlob);
-    rollbackBlob(&conn->crtc->atomic.hdr, data.atomic.hdrBlob);
+    else if (data.atomic.modeBlob)
+        destroyBlob(data.atomic.modeBlob);
+    if (data.atomic.gammad)
+        rollbackBlob(&conn->crtc->atomic.gammaLut, data.atomic.gammaLut);
+    if (data.atomic.degammad)
+        rollbackBlob(&conn->crtc->atomic.degammaLut, data.atomic.degammaLut);
+    if (data.atomic.ctmd)
+        rollbackBlob(&conn->crtc->atomic.ctm, data.atomic.ctmBlob);
+    if (data.atomic.hdrd)
+        rollbackBlob(&conn->crtc->atomic.hdr, data.atomic.hdrBlob);
     destroyBlob(data.atomic.fbDamage);
+    data.atomic = {};
 }
 
 void Aquamarine::CDRMAtomicRequest::apply(SDRMConnectorCommitData& data) {
@@ -451,10 +455,18 @@ void Aquamarine::CDRMAtomicRequest::apply(SDRMConnectorCommitData& data) {
     conn->crtc->atomic.ownModeID = true;
     if (data.atomic.blobbed)
         commitBlob(&conn->crtc->atomic.modeID, data.atomic.modeBlob);
-    commitBlob(&conn->crtc->atomic.gammaLut, data.atomic.gammaLut);
-    commitBlob(&conn->crtc->atomic.ctm, data.atomic.ctmBlob);
-    commitBlob(&conn->crtc->atomic.hdr, data.atomic.hdrBlob);
+    else if (data.atomic.modeBlob)
+        destroyBlob(data.atomic.modeBlob);
+    if (data.atomic.gammad)
+        commitBlob(&conn->crtc->atomic.gammaLut, data.atomic.gammaLut);
+    if (data.atomic.degammad)
+        commitBlob(&conn->crtc->atomic.degammaLut, data.atomic.degammaLut);
+    if (data.atomic.ctmd)
+        commitBlob(&conn->crtc->atomic.ctm, data.atomic.ctmBlob);
+    if (data.atomic.hdrd)
+        commitBlob(&conn->crtc->atomic.hdr, data.atomic.hdrBlob);
     destroyBlob(data.atomic.fbDamage);
+    data.atomic.fbDamage = 0;
 }
 
 Aquamarine::CDRMAtomicImpl::CDRMAtomicImpl(Hyprutils::Memory::CSharedPointer<CDRMBackend> backend_) : backend(backend_) {
@@ -497,22 +509,32 @@ void Aquamarine::CDRMAtomicImpl::finalizeAsync(CDRMAtomicRequest& request, SP<SD
 }
 
 bool Aquamarine::CDRMAtomicImpl::prepareConnector(Hyprutils::Memory::CSharedPointer<SDRMConnector> connector, SDRMConnectorCommitData& data) {
+    data.atomic        = {};
     const auto& STATE  = data.outputState;
     const bool  enable = data.enabled;
     const auto& MODE   = STATE.mode ? STATE.mode : STATE.customMode;
 
     if (data.modeset) {
-        if (!enable)
+        if (!enable || !data.mainFB)
             data.atomic.modeBlob = 0;
         else {
-            if (drmModeCreatePropertyBlob(connector->backend->gpu->fd, &data.modeInfo, sizeof(drmModeModeInfo), &data.atomic.modeBlob)) {
-                connector->backend->backend->log(AQ_LOG_ERROR, "atomic drm: failed to create a modeset blob");
-                return false;
+            bool modeDiffers = true;
+            if (drmModeModeInfo* currentMode = connector->getCurrentMode()) {
+                modeDiffers = memcmp(currentMode, &data.modeInfo, sizeof(drmModeModeInfo)) != 0;
+                free(currentMode);
             }
 
-            TRACE(connector->backend->log(AQ_LOG_TRACE,
-                                          std::format("Connector blob id {}: clock {}, {}x{}, vrefresh {}, name: {}", data.atomic.modeBlob, data.modeInfo.clock,
-                                                      data.modeInfo.hdisplay, data.modeInfo.vdisplay, data.modeInfo.vrefresh, data.modeInfo.name)));
+            if (modeDiffers) {
+                if (drmModeCreatePropertyBlob(connector->backend->gpu->fd, &data.modeInfo, sizeof(drmModeModeInfo), &data.atomic.modeBlob)) {
+                    connector->backend->backend->log(AQ_LOG_ERROR, "atomic drm: failed to create a modeset blob");
+                    return false;
+                }
+                data.atomic.blobbed = true;
+
+                TRACE(connector->backend->log(AQ_LOG_TRACE,
+                                              std::format("Connector blob id {}: clock {}, {}x{}, vrefresh {}, name: {}", data.atomic.modeBlob, data.modeInfo.clock,
+                                                          data.modeInfo.hdisplay, data.modeInfo.vdisplay, data.modeInfo.vrefresh, data.modeInfo.name)));
+            }
         }
     }
 
@@ -607,9 +629,20 @@ bool Aquamarine::CDRMAtomicImpl::prepareConnector(Hyprutils::Memory::CSharedPoin
             data.atomic.fbDamage = 0;
         else {
             TRACE(connector->backend->backend->log(AQ_LOG_TRACE, std::format("atomic drm: clipping damage to pixel size {}", MODE->pixelSize)));
-            std::vector<pixman_box32_t> rects = data.damage.copy().intersect(CBox{{}, MODE->pixelSize}).getRects();
-            if (drmModeCreatePropertyBlob(connector->backend->gpu->fd, rects.data(), sizeof(pixman_box32_t) * rects.size(), &data.atomic.fbDamage)) {
+            CRegion clipped = data.damage.copy();
+            clipped.intersect(0, 0, MODE->pixelSize.x, MODE->pixelSize.y);
+            int                   rectCount = 0;
+            const pixman_box32_t* rects     = pixman_region32_rectangles(clipped.pixman(), &rectCount);
+            if (rectCount <= 0)
+                data.atomic.fbDamage = 0;
+            else if (drmModeCreatePropertyBlob(connector->backend->gpu->fd, rects, sizeof(pixman_box32_t) * (size_t)rectCount, &data.atomic.fbDamage)) {
                 connector->backend->backend->log(AQ_LOG_ERROR, "atomic drm: failed to create a damage blob");
+                const int FD = connector->backend->gpu->fd;
+                for (const uint32_t BLOB : {data.atomic.modeBlob, data.atomic.gammaLut, data.atomic.degammaLut, data.atomic.ctmBlob, data.atomic.hdrBlob}) {
+                    if (BLOB)
+                        drmModeDestroyPropertyBlob(FD, BLOB);
+                }
+                data.atomic = {};
                 return false;
             }
         }
@@ -662,19 +695,20 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
         ok = request2.commit(flags);
 
         if (ok) {
-            request2.apply(data);
-            if (!data.test) {
+            if (data.test) {
+                request2.rollback(data);
+            } else {
+                request2.apply(data);
                 connector->atomic.maxBpc      = data.atomic.maxBpc;
                 connector->atomic.colorspace  = data.atomic.colorspace;
                 connector->atomic.contentType = data.atomic.contentType;
                 connector->atomic.crtcID      = data.atomic.crtcID;
                 connector->atomic.propsCached = true;
                 connector->atomic.colorRange  = data.outputState.colorRange;
+                connector->atomic.vrrEnabled  = data.outputState.adaptiveSync;
+                connector->output->vrrActive  = data.outputState.adaptiveSync;
                 if (data.atomic.ctmd)
                     connector->crtc->atomic.ctmStateKnown = true;
-
-                if (data.mainFB && data.enabled && (flags & DRM_MODE_PAGE_FLIP_EVENT))
-                    connector->sched.onFrameSubmitted();
             }
         } else {
             connector->maxBpcFailed = false;
@@ -708,20 +742,20 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
     // whichever request the kernel accepted owns the blob bookkeeping
     CDRMAtomicRequest& applied = retry.has_value() ? *retry : request;
 
-    if (ok) {
+    if (ok && !data.test) {
         applied.apply(data);
-        if (!data.test) {
-            // remember which connector_state values the kernel last accepted so the
-            // next page-flip can skip emitting unchanged ones (see #265).
-            connector->atomic.maxBpc      = data.atomic.maxBpc;
-            connector->atomic.colorspace  = data.atomic.colorspace;
-            connector->atomic.contentType = data.atomic.contentType;
-            connector->atomic.crtcID      = data.atomic.crtcID;
-            connector->atomic.propsCached = true;
-            connector->atomic.colorRange  = data.outputState.colorRange;
-            if (data.atomic.ctmd)
-                connector->crtc->atomic.ctmStateKnown = true;
-        }
+        // remember which connector_state values the kernel last accepted so the
+        // next page-flip can skip emitting unchanged ones (see #265).
+        connector->atomic.maxBpc      = data.atomic.maxBpc;
+        connector->atomic.colorspace  = data.atomic.colorspace;
+        connector->atomic.contentType = data.atomic.contentType;
+        connector->atomic.crtcID      = data.atomic.crtcID;
+        connector->atomic.propsCached = true;
+        connector->atomic.colorRange  = data.outputState.colorRange;
+        connector->atomic.vrrEnabled  = data.outputState.adaptiveSync;
+        connector->output->vrrActive  = data.outputState.adaptiveSync;
+        if (data.atomic.ctmd)
+            connector->crtc->atomic.ctmStateKnown = true;
     } else
         applied.rollback(data);
 

@@ -5,8 +5,8 @@
 #include <signal.h>
 
 namespace Aquamarine {
-    bool envEnabled(const std::string& env);
-    bool envExplicitlyDisabled(const std::string& env);
+    bool envEnabled(const char* env);
+    bool envExplicitlyDisabled(const char* env);
     bool isTrace();
 };
 

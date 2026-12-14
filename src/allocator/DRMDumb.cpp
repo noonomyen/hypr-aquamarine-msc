@@ -41,6 +41,7 @@ Aquamarine::CDRMDumbBuffer::CDRMDumbBuffer(const SAllocatorBufferParams& params,
 
     data = (uint8_t*)mmap(nullptr, bufferLen, PROT_READ | PROT_WRITE, MAP_SHARED, allocator->drmFD(), offset);
     if (data == MAP_FAILED) {
+        data = nullptr;
         allocator->backend->log(AQ_LOG_ERROR, "failed to mmap a drm_dumb buffer");
         return;
     }

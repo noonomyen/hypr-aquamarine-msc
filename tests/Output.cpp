@@ -1,8 +1,11 @@
 #include <aquamarine/output/Output.hpp>
+#include <aquamarine/allocator/Allocator.hpp>
+#include <aquamarine/allocator/Swapchain.hpp>
 #include <aquamarine/backend/Backend.hpp>
 #include <hyprutils/memory/SharedPtr.hpp>
 #include <cerrno>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #include "OutputTiming.hpp"
 #include "shared.hpp"
@@ -206,6 +209,96 @@ int main() {
     EXPECT(CONVERTED.has_value(), true);
     EXPECT(CONVERTED->time_since_epoch().count(), 155);
     EXPECT(OutputTiming::toSteadyClock(160ns, 150ns, STEADY_EPOCH + 100ns, STEADY_EPOCH + 120ns).has_value(), false);
+
+    // Idle eventfd dispatch: drains readable state without re-arming when empty, and cancels
+    // in-batch callbacks removed by an earlier callback in the same dispatch pass.
+    {
+        SBackendImplementationOptions implOpts;
+        implOpts.backendType        = AQ_BACKEND_NULL;
+        implOpts.backendRequestMode = AQ_BACKEND_REQUEST_MANDATORY;
+        SBackendOptions backendOpts;
+        auto            backend = CBackend::create({implOpts}, backendOpts);
+        EXPECT(backend != nullptr, true);
+        if (backend) {
+            EXPECT(backend->start(), true);
+            const auto FDS = backend->getPollFDs();
+            EXPECT(FDS.empty(), false);
+            const int IDLEFD = FDS.empty() ? -1 : FDS.front()->fd;
+            EXPECT(IDLEFD >= 0, true);
+
+            auto pollReadable = [IDLEFD]() {
+                pollfd pfd = {.fd = IDLEFD, .events = POLLIN};
+                return poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN);
+            };
+
+            EXPECT(pollReadable(), false);
+
+            int                                       ranFirst = 0, ranCancelled = 0;
+            CSharedPointer<std::function<void(void)>> secondFn;
+            secondFn     = makeShared<std::function<void(void)>>([&] { ranCancelled++; });
+            auto firstFn = makeShared<std::function<void(void)>>([&] {
+                ranFirst++;
+                backend->removeIdleEvent(secondFn);
+            });
+
+            backend->addIdleEvent(firstFn);
+            backend->addIdleEvent(secondFn);
+            EXPECT(pollReadable(), true);
+
+            FDS.front()->onSignal();
+            EXPECT(ranFirst, 1);
+            EXPECT(ranCancelled, 0);
+            EXPECT(pollReadable(), false);
+        }
+    }
+
+    // Swapchain cursor bounds across fullReconfigure, shrinking resize, and empty rollback.
+    {
+        class CDummyAllocator : public IAllocator {
+          public:
+            CSharedPointer<IBuffer> acquire(const SAllocatorBufferParams& params, CSharedPointer<CSwapchain>) override {
+                auto buf  = makeShared<CTestBuffer>();
+                buf->size = params.size;
+                return buf;
+            }
+            CSharedPointer<CBackend> getBackend() override {
+                return backend;
+            }
+            int drmFD() override {
+                return -1;
+            }
+            eAllocatorType type() override {
+                return AQ_ALLOCATOR_TYPE_DRM_DUMB;
+            }
+            CSharedPointer<CBackend> backend;
+        };
+
+        SBackendImplementationOptions implOpts;
+        implOpts.backendType        = AQ_BACKEND_NULL;
+        implOpts.backendRequestMode = AQ_BACKEND_REQUEST_MANDATORY;
+        SBackendOptions backendOpts;
+        auto            backend = CBackend::create({implOpts}, backendOpts);
+        EXPECT(backend->start(), true);
+        auto alloc     = makeShared<CDummyAllocator>();
+        alloc->backend = backend;
+
+        auto chain = CSwapchain::create(alloc, backend->getImplementations().front());
+        chain->rollback();
+
+        SSwapchainOptions opts;
+        opts.length = 3;
+        opts.size   = {64, 64};
+        EXPECT(chain->reconfigure(opts), true);
+        (void)chain->next(nullptr);
+        (void)chain->next(nullptr);
+
+        opts.length = 2;
+        opts.size   = {128, 128};
+        EXPECT(chain->reconfigure(opts), true);
+        auto b0 = chain->next(nullptr);
+        auto b1 = chain->next(nullptr);
+        EXPECT(b0 != nullptr && b1 != nullptr && b0 != b1, true);
+    }
 
     return ret;
 }

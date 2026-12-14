@@ -27,7 +27,8 @@ bool Aquamarine::CSwapchain::reconfigure(const SSwapchainOptions& options_) {
         // clear the swapchain
         allocator->getBackend()->log(AQ_LOG_DEBUG, "Swapchain: Clearing");
         buffers.clear();
-        options = options_;
+        options      = options_;
+        lastAcquired = 0;
         return true;
     }
 
@@ -89,7 +90,8 @@ bool Aquamarine::CSwapchain::fullReconfigure(const SSwapchainOptions& options_) 
         bfs.emplace_back(buf);
     }
 
-    buffers = std::move(bfs);
+    buffers      = std::move(bfs);
+    lastAcquired = 0;
 
     return true;
 }
@@ -102,6 +104,10 @@ bool Aquamarine::CSwapchain::resize(size_t newSize) {
         while (buffers.size() > newSize) {
             buffers.pop_back();
         }
+        if (newSize == 0)
+            lastAcquired = 0;
+        else if (lastAcquired >= (int)newSize)
+            lastAcquired = (int)newSize - 1;
     } else {
         while (buffers.size() < newSize) {
             auto buf = allocator->acquire(
@@ -127,9 +133,13 @@ const SSwapchainOptions& Aquamarine::CSwapchain::currentOptions() {
 }
 
 void Aquamarine::CSwapchain::rollback() {
+    if (options.length == 0) {
+        lastAcquired = 0;
+        return;
+    }
     lastAcquired--;
-    if (lastAcquired < 0)
-        lastAcquired = options.length - 1;
+    if (lastAcquired < 0 || (size_t)lastAcquired >= options.length)
+        lastAcquired = (int)options.length - 1;
 }
 
 SP<IAllocator> Aquamarine::CSwapchain::getAllocator() {

@@ -136,8 +136,8 @@ descriptor, so the two sides never share a GL context and there is **no EGL inte
 `CMSCTransfer` owns a private Vulkan device on the **compose GPU**, matched by DRM render
 node: it enumerates physical devices, reads `VkPhysicalDeviceDrmPropertiesEXT`, and picks
 the one whose render node is the compose backend's `drmRenderNodeFD()` - no vendor guess.
-The instance and device are created with `DISPLAY` hidden, because the NVIDIA ICD opens an
-X display during init and blocks if nothing answers.
+The instance is created once with `DISPLAY` hidden and reused across device rebuilds, because the
+NVIDIA ICD opens an X display on initial load and blocks if nothing answers.
 
 The copy is submitted to one queue family, chosen up front and with no fallback:
 
@@ -264,8 +264,9 @@ The copy can check the reported damage against the pixels before it records anyt
 - Dirty cells become copy rectangles through horizontal runs inside a cell row, a vertical merge of
   runs that share an x range, and cheapest-pair merges until the rectangle cap is reached. Every
   rectangle is clipped to the frame. The merge is a pure function with a unit test of its own.
-- The shadow is per frame, not per destination: it answers "what did the frame look like when we
-  last scanned it", while each destination's owed set answers "what is this buffer still missing".
+- The shadow, blink frame, and rotating destination set are tracked per output rather than per
+  destination buffer: the shadow answers "what did this output's frame look like when we last
+  scanned it", while each destination's owed set answers "what is this buffer still missing".
   The ring stays correct because of the owed set, not because of the shadow.
 - `AQ_MSC_DAMAGE_BLINK=1` overlays the regions the copy moves with a translucent red tint, blended
   from the real source so the picture stays readable and the regions are visible. Because the
@@ -280,15 +281,17 @@ The copy can check the reported damage against the pixels before it records anyt
   unsupported cell size, or a pipeline that cannot be created. There is no silent fallback, and a
   pass whose fence wait times out is skipped in favour of the reported damage.
 
-### Why the scan is not gated on the size of the hint
+### Why the scan is not gated on large hints
 
 A gate like "skip the scan when the compositor reports most of the frame" looks cheap and is wrong for
 the case the pass exists for. Software that does not report damage - it repaints its whole surface
 instead - leaves the compositor no way to know which parts really changed, so the whole surface is
 reported as damaged and a large-hint gate would disable the scan exactly where it pays. The scan is
 the only thing that can tell "reported everything" from "changed everything", and its cost is accepted
-in the modes that ask for it. A frame budget too small for the scan (very high frame rates) is handled
-by leaving the mode off, not by guessing from the hint.
+in the modes that ask for it. Conversely, when `compositor+grid` receives a tiny hint below the scan
+floor, copying those boxes directly on the async copy engine avoids the synchronous commit-thread
+producer wait; those deferred boxes are recorded in a stale-shadow region and folded into the next
+scan so the shadow never loses track of pixel transitions.
 
 ### The display side, failure, and teardown
 

@@ -161,7 +161,7 @@ namespace Aquamarine {
         // last frame, or null when the caller has nothing to trust, in which case every
         // destination takes a whole frame.
         bool copy(Hyprutils::Memory::CSharedPointer<IBuffer> src, Hyprutils::Memory::CSharedPointer<IBuffer> dst, int waitFd, Hyprutils::OS::CFileDescriptor& outFence,
-                  const Hyprutils::Math::CRegion* damage = nullptr);
+                  const Hyprutils::Math::CRegion* damage = nullptr, uintptr_t outputKey = 0);
 
         Hyprutils::Memory::CWeakPointer<CDRMBackend>  primary();
 
@@ -173,20 +173,23 @@ namespace Aquamarine {
         CMSCTransfer(Hyprutils::Memory::CWeakPointer<CDRMBackend> primary, Hyprutils::Memory::CSharedPointer<CBackend> logBackend, bool useCopyEngine);
 
         bool allocateDestinationStorage(VkDeviceSize bytes, SMSCBufferStorage& out);
+        void retireDestination(CMSCBuffer& buf);
         void freeDestinationStorage(SMSCBufferStorage& storage);
 
+        struct SOutputScanState;
+        bool ensureHostBuffer(VkBuffer& buf, VkDeviceMemory& mem, void*& ptr, VkDeviceSize bytes, VkDeviceSize& have);
         // Grid damage scan: create the pass, run it for one frame and return the merged copy
         // rectangles. `hint` is the compositor's damage (a superset of what changed), or null to
         // scan the whole frame; the shadow is refreshed with what the pass saw.
         bool scanInit();
-        bool scanRun(const Hyprutils::Math::CRegion* hint, uint32_t width, uint32_t height, uint32_t fourcc, VkImage srcImage, VkImageView srcView, int waitFd,
-                     bool& waitedOnProducer, std::vector<SMSCDamageRect>& out);
+        bool scanRun(SOutputScanState& outState, const Hyprutils::Math::CRegion* hint, uint32_t width, uint32_t height, uint32_t fourcc, VkImage srcImage, VkImageView srcView,
+                     int waitFd, bool& waitedOnProducer, std::vector<SMSCDamageRect>& out);
         void scanDestroy();
 
         // Blink: an image holding the alpha-blended red highlight for the decided damage, used as
         // the copy source for the damaged boxes so the regions the copy touched are visible.
-        bool ensureBlink(const Hyprutils::Math::CRegion& paint, uint32_t width, uint32_t height, uint32_t fourcc, VkImage srcImage, VkImageView srcView, int waitFd,
-                         bool& waitedOnProducer);
+        bool ensureBlink(SOutputScanState& outState, const Hyprutils::Math::CRegion& paint, uint32_t width, uint32_t height, uint32_t fourcc, VkImage srcImage, VkImageView srcView,
+                         int waitFd, bool& waitedOnProducer);
 
         // One import per producer buffer, kept while the compositor still holds it: importing
         // one costs a vkCreateImage plus a dedicated allocation of its dma-buf.
@@ -236,7 +239,9 @@ namespace Aquamarine {
         // buffer is written. It belongs to the buffer, because the ring is what makes a frame
         // miss damage, and a buffer that has never been filled is not in sync with anything.
         Hyprutils::Math::CRegion        m_pendingDamage;
-        bool                            m_seeded = false;
+        bool                            m_seeded      = false;
+        size_t                          m_lastSlot    = 0;
+        uint64_t                        m_lastCopySeq = 0;
 
         const Hyprutils::Math::CRegion& pendingDamage() const;
         bool                            seeded() const;

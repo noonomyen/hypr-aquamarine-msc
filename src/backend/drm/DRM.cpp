@@ -64,6 +64,30 @@ static bool shouldSubmitCTM(SP<SDRMConnector> connector, const COutputState::SIn
     return connector->crtc->props.values.ctm && !connector->crtc->atomic.ctmStateKnown;
 }
 
+static void copyCommitOutputState(COutputState::SInternalState& dst, const COutputState::SInternalState& src, bool copyLuts) {
+    dst.committed        = src.committed;
+    dst.enabled          = src.enabled;
+    dst.adaptiveSync     = src.adaptiveSync;
+    dst.presentationMode = src.presentationMode;
+    if (copyLuts) {
+        dst.gammaLut   = src.gammaLut;
+        dst.degammaLut = src.degammaLut;
+    }
+    dst.lastModeSize     = src.lastModeSize;
+    dst.mode             = src.mode;
+    dst.customMode       = src.customMode;
+    dst.drmFormat        = src.drmFormat;
+    dst.buffer           = src.buffer;
+    dst.explicitInFence  = src.explicitInFence;
+    dst.explicitOutFence = src.explicitOutFence;
+    dst.ctm              = src.ctm;
+    dst.wideColorGamut   = src.wideColorGamut;
+    dst.hdrMetadata      = src.hdrMetadata;
+    dst.contentType      = src.contentType;
+    dst.colorRange       = src.colorRange;
+    dst.maxBpc           = src.maxBpc;
+}
+
 Aquamarine::CDRMBackend::CDRMBackend(SP<CBackend> backend_) : backend(backend_) {
     listeners.sessionActivate = backend->session->events.changeActive.listen([this] {
         if (backend->session->active) {
@@ -1498,7 +1522,8 @@ eBackendGPUDriver Aquamarine::CDRMBackend::gpuDriver() {
 // framebuffer apart from a fence KMS refuses. The display can show a destination that
 // is still being written.
 static bool mscFencesDisabled() {
-    return envEnabled("AQ_MSC_NO_FENCE");
+    static const bool DISABLED = envEnabled("AQ_MSC_NO_FENCE");
+    return DISABLED;
 }
 
 // KMS only takes a copy fence when the CRTC supports explicit sync, and the cursor copy
@@ -1512,7 +1537,8 @@ static bool mscWaitCopyFence(int fd) {
 bool Aquamarine::CDRMBackend::mscEnabled() {
     // scanGPUs already refuses to start when AQ_MSC is set to anything but 1,
     // so this is the switch and nothing else.
-    return envEnabled("AQ_MSC");
+    static const bool ENABLED = envEnabled("AQ_MSC");
+    return ENABLED;
 }
 
 // A copy that failed fatally, or a slot that never signalled, leaves a transfer that cannot
@@ -1551,15 +1577,21 @@ SP<CMSCTransfer>          Aquamarine::CDRMBackend::mscTransfer() {
 
     ++mscAttempts;
     // scanGPUs validated this already: transfer or graphics, nothing else reaches here
-    const char* queue         = getenv("AQ_MSC_QUEUE");
-    const char* copy          = getenv("AQ_MSC_COPY");
-    const bool  useCopyEngine = !queue || std::string{queue} == "transfer";
-    msc                       = CMSCTransfer::create(self, backend.lock(), useCopyEngine);
+    static const std::string QUEUE_NAME = [] {
+        const char* q = getenv("AQ_MSC_QUEUE");
+        return q ? std::string{q} : std::string{};
+    }();
+    static const std::string COPY_NAME = [] {
+        const char* c = getenv("AQ_MSC_COPY");
+        return c ? std::string{c} : std::string{};
+    }();
+    const bool useCopyEngine = QUEUE_NAME.empty() || QUEUE_NAME == "transfer";
+    msc                      = CMSCTransfer::create(self, backend.lock(), useCopyEngine);
     if (msc) {
         mscCopiesAtBuild = msc->copyCount();
         backend->log(AQ_LOG_DEBUG,
-                     std::format("drm: MSC ready (copy {}, queue {}): compose {} copies into linear scanout buffers, the display GPU stays render-free", copy ? copy : "<unset>",
-                                 queue ? queue : "<unset>", gpu->path));
+                     std::format("drm: MSC ready (copy {}, queue {}): compose {} copies into linear scanout buffers, the display GPU stays render-free",
+                                 COPY_NAME.empty() ? "<unset>" : COPY_NAME.c_str(), QUEUE_NAME.empty() ? "<unset>" : QUEUE_NAME.c_str(), gpu->path));
     } else
         backend->log(AQ_LOG_ERROR,
                      std::format("drm: MSC: no Vulkan copy engine for the compose GPU {} (attempt {}/{})", gpu ? gpu->path : "<unknown>", mscAttempts, MSC_MAX_ATTEMPTS));
@@ -2228,12 +2260,12 @@ void Aquamarine::SDRMConnector::connect(drmModeConnector* connector) {
         aqMode->preferred   = (drmMode.type & DRM_MODE_TYPE_PREFERRED);
         aqMode->modeInfo    = drmMode;
 
-        if (i == 1)
+        if (i == 0 || (aqMode->preferred && (!fallbackMode || !fallbackMode->preferred)))
             fallbackMode = aqMode;
 
         output->modes.emplace_back(aqMode);
 
-        if (currentModeInfo && std::memcmp(&drmMode, currentModeInfo, sizeof(drmModeModeInfo)) != 0) {
+        if (currentModeInfo && std::memcmp(&drmMode, currentModeInfo, sizeof(drmModeModeInfo)) == 0) {
             output->state->setMode(aqMode);
 
             //uint64_t modeID = 0;
@@ -2277,14 +2309,14 @@ void Aquamarine::SDRMConnector::connect(drmModeConnector* connector) {
     if (props.values.max_bpc && !introspectDRMPropRange(backend->gpu->fd, props.values.max_bpc, maxBpcBounds.data(), &maxBpcBounds[1]))
         backend->backend->log(AQ_LOG_ERROR, "drm: Failed to check max_bpc");
 
-    size_t               edidLen  = 0;
-    uint8_t*             edidData = (uint8_t*)getDRMPropBlob(backend->gpu->fd, id, props.values.edid, &edidLen);
-
-    std::vector<uint8_t> edid{edidData, edidData + edidLen};
-    auto                 parsedEDID = parseEDID(edid);
-
+    size_t               edidLen    = 0;
+    uint8_t*             edidData   = (uint8_t*)getDRMPropBlob(backend->gpu->fd, id, props.values.edid, &edidLen);
+    IOutput::SParsedEDID parsedEDID = {};
+    if (edidData && edidLen > 0) {
+        std::vector<uint8_t> edid{edidData, edidData + edidLen};
+        parsedEDID = parseEDID(std::move(edid));
+    }
     free(edidData);
-    edid = {};
 
     // TODO: subconnectors
 
@@ -2623,10 +2655,13 @@ SP<IBuffer> Aquamarine::CDRMOutput::mgpuNextBuffer(SP<IAllocator> allocator, SP<
     OPTIONS.scanout  = true;
     if (OPTIONS.length == 0)
         OPTIONS.length = 2;
+    if (!cursor)
+        OPTIONS.length = std::max(OPTIONS.length, chain->currentOptions().length);
     if (cursor) {
-        // The cursor chain is ours alone: take the source's format and a fixed length.
+        // The cursor chain is ours alone: take the source's format and a 3-deep ring so multiple
+        // setCursor updates within one vblank never overwrite the live front cursor or pendingCursor.
         OPTIONS.format = format;
-        OPTIONS.length = 2;
+        OPTIONS.length = 3;
     }
 
     if (syncRequired) {
@@ -2644,9 +2679,26 @@ SP<IBuffer> Aquamarine::CDRMOutput::mgpuNextBuffer(SP<IAllocator> allocator, SP<
         return nullptr;
     }
 
-    auto next = chain->next(nullptr);
+    const IBuffer* PENDING_CURSOR_BUF = (cursor && connector && connector->crtc && connector->crtc->pendingCursor) ? connector->crtc->pendingCursor->buffer.get() : nullptr;
+    const auto     acquireUnpinned    = [&]() -> SP<IBuffer> {
+        for (size_t attempt = 0; attempt < OPTIONS.length; ++attempt) {
+            auto candidate = chain->next(nullptr);
+            if (!candidate)
+                return nullptr;
+            if (!candidate->lockedByBackend && candidate.get() != PENDING_CURSOR_BUF)
+                return candidate;
+        }
+        return nullptr;
+    };
+
+    auto next = acquireUnpinned();
+    if (!next && !syncRequired && OPTIONS.length < 3) {
+        OPTIONS.length = 3;
+        if (chain->reconfigure(OPTIONS))
+            next = acquireUnpinned();
+    }
     if (!next)
-        backend->log(AQ_LOG_ERROR, "drm: the destination swapchain has no buffer");
+        backend->log(AQ_LOG_ERROR, "drm: the destination swapchain has no free buffer");
 
     return next;
 }
@@ -2655,7 +2707,7 @@ bool Aquamarine::CDRMOutput::prepareAsyncCommitData(const COutputState::CSnapsho
                                                     bool& mgpuAcquired, bool& requiresSync) {
     const auto& STATE = snapshot.state();
 
-    data.outputState   = STATE;
+    copyCommitOutputState(data.outputState, STATE, false);
     data.cursorPos     = cursorPos;
     data.cursorHotspot = cursorHotspot;
     data.cursorVisible = cursorVisible;
@@ -2683,7 +2735,7 @@ bool Aquamarine::CDRMOutput::prepareAsyncCommitData(const COutputState::CSnapsho
         Hyprutils::OS::CFileDescriptor copyFence;
         const bool                     HAVE_DAMAGE = (STATE.committed & COutputState::AQ_OUTPUT_STATE_DAMAGE) != 0;
         const int                      WAITFD      = (STATE.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) ? STATE.explicitInFence : -1;
-        if (!MSC->copy(STATE.buffer, NEW_BUFFER, WAITFD, copyFence, HAVE_DAMAGE ? &STATE.damage : nullptr)) {
+        if (!MSC->copy(STATE.buffer, NEW_BUFFER, WAITFD, copyFence, HAVE_DAMAGE ? &STATE.damage : nullptr, (uintptr_t)this)) {
             backend->log(AQ_LOG_ERROR, "drm: MSC async copy failed");
             return false;
         }
@@ -2769,7 +2821,7 @@ bool Aquamarine::CDRMOutput::prepareAsyncCommitData(const COutputState::CSnapsho
     data.flags = DRM_MODE_PAGE_FLIP_EVENT;
     if (STATE.presentationMode == AQ_OUTPUT_PRESENTATION_IMMEDIATE)
         data.flags |= DRM_MODE_PAGE_FLIP_ASYNC;
-    if (STATE.committed & COutputState::AQ_OUTPUT_STATE_DAMAGE)
+    if ((STATE.committed & COutputState::AQ_OUTPUT_STATE_DAMAGE) && connector->crtc && connector->crtc->primary && connector->crtc->primary->props.values.fb_damage_clips)
         data.damage = STATE.damage.copy();
     if (MODE->modeInfo)
         data.modeInfo = *MODE->modeInfo;
@@ -2899,10 +2951,17 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
         return true;
 
     SDRMConnectorCommitData data;
-    data.outputState   = STATE;
+    bool copiedLuts = NEEDS_RECONFIG || lastCommitNoBuffer || (COMMITTED & (COutputState::AQ_OUTPUT_STATE_GAMMA_LUT | COutputState::AQ_OUTPUT_STATE_DEGAMMA_LUT));
+    copyCommitOutputState(data.outputState, STATE, copiedLuts);
     data.cursorPos     = cursorPos;
     data.cursorHotspot = cursorHotspot;
     data.cursorVisible = cursorVisible;
+
+    bool        mgpuAcquired = false;
+    CScopeGuard rollbackMgpu([this, &mgpuAcquired] {
+        if (mgpuAcquired && mgpu.swapchain)
+            mgpu.swapchain->rollback();
+    });
 
     // A commit that carries no new buffer has nothing to blit: STATE.buffer is the one we already copied
     SP<CDRMFB>                     blittedFB;
@@ -2932,10 +2991,11 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
                 auto NEWAQBUF = mgpuNextBuffer(MSCALLOC, mgpu.swapchain, STATE.buffer->size, STATE.buffer->dmabuf().format, false);
                 if (!NEWAQBUF)
                     return false;
+                mgpuAcquired = true;
 
                 const bool HAVE_DAMAGE = (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_DAMAGE) != 0;
                 const int  WAITFD      = (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) ? STATE.explicitInFence : -1;
-                if (!MSC->copy(STATE.buffer, NEWAQBUF, WAITFD, mscFence, HAVE_DAMAGE ? &STATE.damage : nullptr)) {
+                if (!MSC->copy(STATE.buffer, NEWAQBUF, WAITFD, mscFence, HAVE_DAMAGE ? &STATE.damage : nullptr, (uintptr_t)this)) {
                     backend->backend->log(AQ_LOG_ERROR, "drm: MSC copy failed");
                     return false;
                 }
@@ -2980,6 +3040,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
                 auto NEWAQBUF = mgpuNextBuffer(backend->rendererState.allocator, mgpu.swapchain, STATE.buffer->size, STATE.buffer->dmabuf().format, false);
                 if (!NEWAQBUF)
                     return false;
+                mgpuAcquired = true;
 
                 SP<Aquamarine::CDRMRenderer> primaryRenderer;
                 if (backend->primary)
@@ -3022,6 +3083,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
                 auto NEWAQBUF = mgpuNextBuffer(backend->dumbAllocator, mgpu.swapchain, STATE.buffer->size, STATE.buffer->dmabuf().format, false);
                 if (!NEWAQBUF)
                     return false;
+                mgpuAcquired = true;
 
                 auto blitResult = primaryRenderer->blit(STATE.buffer, NEWAQBUF, nullptr,
                                                         (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) ? STATE.explicitInFence : -1);
@@ -3086,15 +3148,20 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
     if (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_HDR)
         data.hdrMetadata = STATE.hdrMetadata;
 
-    data.blocking  = BLOCKING || formatMismatch;
-    data.modeset   = NEEDS_RECONFIG || lastCommitNoBuffer || formatMismatch;
+    data.blocking = BLOCKING || formatMismatch;
+    data.modeset  = NEEDS_RECONFIG || lastCommitNoBuffer || formatMismatch;
+    if (data.modeset && !copiedLuts) {
+        data.outputState.gammaLut   = STATE.gammaLut;
+        data.outputState.degammaLut = STATE.degammaLut;
+        copiedLuts                  = true;
+    }
     data.flags     = flags;
     data.test      = onlyTest;
     data.enabled   = STATE.enabled;
     data.committed = COMMITTED;
     if (mscFenceProvided)
         data.committed |= COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE;
-    if (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_DAMAGE)
+    if ((COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_DAMAGE) && connector->crtc->primary && connector->crtc->primary->props.values.fb_damage_clips)
         data.damage = STATE.damage.copy();
     if (MODE->modeInfo.has_value())
         data.modeInfo = *MODE->modeInfo;
@@ -3136,6 +3203,11 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
     if (!ok && !data.modeset && !connector->commitTainted) {
         // attempt to re-modeset, however, flip a tainted flag if the modesetting fails
         // to avoid doing this over and over.
+        if (!copiedLuts) {
+            data.outputState.gammaLut   = STATE.gammaLut;
+            data.outputState.degammaLut = STATE.degammaLut;
+            copiedLuts                  = true;
+        }
         data.modeset  = true;
         data.blocking = true;
         data.flags    = onlyTest ? 0 : DRM_MODE_PAGE_FLIP_EVENT;
@@ -3147,6 +3219,8 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
 
     if (onlyTest || !ok)
         return ok;
+
+    mgpuAcquired = false;
 
     events.commit.emit();
     state->consume(SNAPSHOT);
@@ -3627,9 +3701,20 @@ SP<CDRMFB> Aquamarine::CDRMFB::create(SP<IBuffer> buffer_, Hyprutils::Memory::CW
     if (isNew)
         *isNew = true;
 
-    if (auto at = buffer_->attachments.get<CDRMBufferAttachment>()) {
-        fb = at->fb;
-        TRACE(backend_->log(AQ_LOG_TRACE, std::format("drm: CDRMFB: buffer has drmfb attachment with fb {:x}", (uintptr_t)fb.get())));
+    auto at = buffer_->attachments.get<CDRMBufferAttachment>();
+    if (at) {
+        if (at->fb && at->fb->backend == backend_)
+            fb = at->fb;
+        else {
+            for (const auto& EFB : at->extraFbs) {
+                if (EFB && EFB->backend == backend_) {
+                    fb = EFB;
+                    break;
+                }
+            }
+        }
+        if (fb)
+            TRACE(backend_->log(AQ_LOG_TRACE, std::format("drm: CDRMFB: buffer has drmfb attachment with fb {:x}", (uintptr_t)fb.get())));
     }
 
     if (fb) {
@@ -3643,7 +3728,10 @@ SP<CDRMFB> Aquamarine::CDRMFB::create(SP<IBuffer> buffer_, Hyprutils::Memory::CW
     if (!fb->id)
         return nullptr;
 
-    buffer_->attachments.add(makeShared<CDRMBufferAttachment>(fb));
+    if (at)
+        at->extraFbs.emplace_back(fb);
+    else
+        buffer_->attachments.add(makeShared<CDRMBufferAttachment>(fb));
 
     return fb;
 }

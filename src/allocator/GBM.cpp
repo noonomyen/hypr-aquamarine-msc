@@ -146,7 +146,7 @@ Aquamarine::CGBMBuffer::CGBMBuffer(const SAllocatorBufferParams& params, Hypruti
         // Try to use the linear format if available for cross-GPU compatibility.
         // However, Nvidia doesn't support linear, so this is a best-effort basis.
         for (auto const& f : FORMATS) {
-            if (f.drmFormat == DRM_FORMAT_MOD_LINEAR) {
+            if (f.drmFormat == attrs.format && std::ranges::find(f.modifiers, DRM_FORMAT_MOD_LINEAR) != f.modifiers.end()) {
                 allocator->backend->log(AQ_LOG_DEBUG, "GBM: Buffer is marked as multigpu, using linear format");
                 explicitModifiers = {DRM_FORMAT_MOD_LINEAR};
                 break;
